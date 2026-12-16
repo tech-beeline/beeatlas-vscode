@@ -4,14 +4,10 @@ on:
   push:
     branches:
       - main
+      - 'feat/**'
     tags:
       - '[0-9]*.[0-9]*.[0-9]*'
   workflow_dispatch:
-  workflow_run:
-    workflows:
-      - Smoke test
-    types:
-      - completed
 
 env:
   REGISTRY: ghcr.io
@@ -19,9 +15,6 @@ env:
 
 jobs:
   build-and-push:
-    if: |
-      github.event_name != 'workflow_run' ||
-      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -53,17 +46,30 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # Теги: имя ветки (кроме default) и sha — для любой сборки,
+      # latest и semver/dev из git describe — только для main и git-тегов,
+      # чтобы сборка из feature-ветки или ручной запуск не перезаписали latest.
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,format=short,prefix=sha-
+            type=ref,event=branch,enable=${{ github.ref_type == 'branch' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+            type=raw,value=${{ steps.version.outputs.version }},enable=${{ github.ref_type == 'tag' || github.ref_name == 'main' }}
+            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+
       - name: Build and push Docker image
         uses: docker/build-push-action@v5
         with:
           context: .
           push: true
           platforms: linux/amd64,linux/arm64
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

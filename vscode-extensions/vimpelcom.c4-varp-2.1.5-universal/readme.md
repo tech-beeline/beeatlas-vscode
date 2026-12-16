@@ -6,7 +6,7 @@
 architecture diagrams directly from code. Powered by [Langium](https://langium.org/).
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://github.com/tech-beeline/varp/blob/HEAD/LICENSE)
-[![VS Code Marketplace](https://img.shields.io/badge/VS%20Code%20Marketplace-2.1.3-0078D4.svg)](https://marketplace.visualstudio.com/items?itemName=vimpelcom.c4-varp)
+[![VS Code Marketplace](https://img.shields.io/badge/VS%20Code%20Marketplace-2.1.5-0078D4.svg)](https://marketplace.visualstudio.com/items?itemName=vimpelcom.c4-varp)
 [![Open VSX](https://img.shields.io/open-vsx/v/vimpelcom/c4-varp.svg?label=Open%20VSX)](https://open-vsx.org/extension/vimpelcom/c4-varp)
 [![Node.js 24.18.0](https://img.shields.io/badge/Node.js-24.18.0-339933.svg)](https://github.com/tech-beeline/varp/blob/HEAD/package.json)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.5-3178C6.svg)](https://github.com/tech-beeline/varp/blob/HEAD/package.json)
@@ -52,6 +52,7 @@ written for Structurizr parses, validates and renders here the same way, unchang
 - **Syntax highlighting** with a generated TextMate grammar
 - **Semantic tokens** (macros, classes, properties)
 - **Inlay hints** — inline `name:`, `description:`, `technology:` labels
+- **Formatting** — aligns indentation for the whole document, the selected range, or the current line while typing (`}` and Enter)
 - **Document links** — `Ctrl+Click` on `!include` paths and `extendsUri` to navigate
 - **Scope provider** — hierarchical identifiers and cross-file references
 - **CodeLens** — actions above each view and above the workspace

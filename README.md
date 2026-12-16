@@ -3,7 +3,7 @@
 Web IDE для BeeAtlas: [code-server](https://github.com/cdr/code-server) (VS Code в браузере) + расширение C4
 (`vimpelcom.c4-varp`) для работы с Architecture As A Code и диаграммами Structurizr.
 
-Расширение **вендорится в репозиторий** (`vscode-extensions/`, актуальная версия 2.1.3) и запекается в образ:
+Расширение **вендорится в репозиторий** (`vscode-extensions/`, актуальная версия 2.1.5) и запекается в образ:
 сборка и запуск не обращаются к маркетплейсу, поэтому IDE работает в закрытых сетях без доступа в интернет.
 Автообновление расширений и проверка обновлений отключены (см. «Работа без доступа в интернет»).
 
@@ -17,7 +17,7 @@ Web IDE для BeeAtlas: [code-server](https://github.com/cdr/code-server) (VS C
 | `Dockerfile` | Ubuntu 24.04 + Node 20 + code-server + C4-расширение из `vscode-extensions/` |
 | `entrypoint.sh` | Установка сертификатов из `/certs`, восстановление расширений, пароль, запуск code-server |
 | `docker-compose.yml` | Локальный запуск (сборка из исходников или готовый образ) |
-| `vscode-extensions/` | Вендоренное расширение `vimpelcom.c4-varp` 2.1.3 (ставится в образ и монтируется в контейнер) |
+| `vscode-extensions/` | Вендоренное расширение `vimpelcom.c4-varp` 2.1.5 (ставится в образ и монтируется в контейнер) |
 
 ## Переменные окружения
 

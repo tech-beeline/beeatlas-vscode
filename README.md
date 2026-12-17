@@ -17,6 +17,7 @@ Web IDE для BeeAtlas: [code-server](https://github.com/cdr/code-server) (VS C
 | `Dockerfile` | Ubuntu 24.04 + Node 20 + code-server + C4-расширение из `vscode-extensions/` (запекается в `/opt/beeatlas`) |
 | `entrypoint.sh` | Запуск без root: офлайн-настройки, восстановление расширений из `/opt/beeatlas`, сертификаты `/certs` (если есть root) |
 | `docker-compose.yml` | Локальный запуск (сборка из исходников или готовый образ) |
+| `charts/beeatlas-vscode/` | Helm-чарт: Deployment/Service/Ingress/PVC/Secret с non-root и read-only корнем |
 | `deploy/kubernetes.example.yaml` | Пример Deployment/Service/PVC для Kubernetes (non-root, PVC на `/home/vscode`) |
 | `vscode-extensions/` | Вендоренное расширение `vimpelcom.c4-varp` 2.1.5 (ставится в образ и монтируется в контейнер) |
 
@@ -105,6 +106,56 @@ securityContext:
 ```
 
 Готовый манифест: [`deploy/kubernetes.example.yaml`](deploy/kubernetes.example.yaml).
+
+## Helm чарт
+
+Чарт лежит в [`charts/beeatlas-vscode/`](charts/beeatlas-vscode) и повторяет ту же модель безопасности:
+`runAsNonRoot`, `runAsUser/Group: 1000`, `fsGroup: 1000`, `readOnlyRootFilesystem: true`,
+`capabilities.drop: [ALL]`, PVC на `/home/vscode`, `/tmp` — `emptyDir`.
+Один PVC на `/home/vscode` содержит и состояние IDE (`~/.local/share/code-server`, включая расширения),
+и рабочую директорию `workspace`.
+
+```bash
+# из реестра (версии публикует CI)
+helm install web-ide oci://ghcr.io/tech-beeline/charts/beeatlas-vscode \
+  --version 0.1.0-<sha> \
+  --set password='my_secure_password'
+
+# локально из репозитория
+helm install web-ide ./charts/beeatlas-vscode \
+  --set image.tag=feat-bump-varp-c4-2.1.5 \
+  --set password='my_secure_password' \
+  --set ingress.enabled=true \
+  --set 'ingress.hosts[0].host=web-ide.local'
+
+# проверка без установки
+helm template web-ide ./charts/beeatlas-vscode --set password=x | less
+```
+
+Ключевые values:
+
+| Параметр | По умолчанию | Описание |
+|----------|--------------|----------|
+| `image.repository` | `ghcr.io/tech-beeline/beeatlas-vscode` | Образ |
+| `image.tag` | `latest` | Тег (`feat-*`, `sha-*`, semver) |
+| `password` / `existingSecret` | `""` | Пароль IDE; без одного из них чарт не рендерится |
+| `workspace` | `workspace` | Каталог проектов внутри `/home/vscode` (и внутри PVC) |
+| `persistence.enabled` / `existingClaim` | `true` / `""` | PVC для `/home/vscode` или готовый PVC |
+| `persistence.size` | `5Gi` | Размер создаваемого PVC |
+| `resources` | requests `100m`/`200Mi`, limits `500m`/`1000Mi` | Лимиты пода: по умолчанию 5× от requests, переопределяются целиком |
+| `service.type` / `nodePort` | `ClusterIP` / — | Доступ к IDE |
+| `ingress.enabled` | `false` | Ingress (class `nginx`, WebSocket-таймауты 3600 с) |
+
+### Публикация чарта
+
+Workflow [`.github/workflows/helm.yml`](.github/workflows/helm.yml) на каждый push в `main`/`feat/**`,
+git-тег и вручную: `helm lint`, рендер всех вариантов values, `helm package` и `helm push` в
+`oci://ghcr.io/<owner>/charts` (`GITHUB_TOKEN`, права `packages: write`).
+
+Версия чарта: `<version из Chart.yaml>-<short sha>` (например `0.1.0-3f1fecb`) — уникальна на каждый коммит,
+поэтому прежние версии не перезаписываются; при push git-тега версия — ровно имя тега.
+Пакет чарта в GHCR по умолчанию приватный: чтобы `helm pull`/`helm install` работали анонимно,
+в настройках пакета `charts/beeatlas-vscode` нужно выставить видимость **Public** (как для образа).
 
 Что учесть:
 

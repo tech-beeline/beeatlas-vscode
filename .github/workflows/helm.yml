@@ -1,0 +1,90 @@
+name: Helm chart
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+    tags:
+      - '[0-9]*.[0-9]*.[0-9]*'
+  pull_request:
+    branches: [ main, master ]
+    paths:
+      - 'charts/**'
+      - '.github/workflows/helm.yml'
+  workflow_dispatch:
+
+env:
+  CHART_DIR: charts/beeatlas-vscode
+
+jobs:
+  lint-and-publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint chart
+        run: helm lint "$CHART_DIR" --set password=ci-dummy
+
+      - name: Render templates
+        run: |
+          helm template ci "$CHART_DIR" --set password=ci-dummy > /dev/null
+          helm template ci "$CHART_DIR" --set password=ci-dummy \
+            --set ingress.enabled=true \
+            --set 'ingress.hosts[0].host=web-ide.local' \
+            --set 'ingress.tls[0].secretName=web-ide-tls' \
+            --set 'ingress.tls[0].hosts[0]=web-ide.local' > /dev/null
+          helm template ci "$CHART_DIR" --set password=ci-dummy \
+            --set persistence.existingClaim=ci-pvc > /dev/null
+          helm template ci "$CHART_DIR" --set password=ci-dummy \
+            --set persistence.enabled=false > /dev/null
+          helm template ci "$CHART_DIR" --set password=ci-dummy \
+            --set service.type=NodePort --set service.nodePort=30088 > /dev/null
+
+      - name: Determine chart version
+        id: version
+        run: |
+          BASE="$(awk '/^version:/ {print $2}' "$CHART_DIR/Chart.yaml")"
+          APP="$(awk '/^appVersion:/ {gsub(/"/, "", $2); print $2}' "$CHART_DIR/Chart.yaml")"
+          # OCI-тег Helm — это semver без '+', поэтому версия всегда
+          #   main/push  → <base>-<sha>, уникально и не перезаписывает прежние
+          #   git-тег    → ровно имя тега
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="${BASE}-$(git rev-parse --short=7 HEAD)"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${APP}" >> "$GITHUB_OUTPUT"
+          echo "ℹ️ chart ${VERSION} (app ${APP})"
+
+      - name: Package chart
+        run: |
+          mkdir -p dist
+          helm package "$CHART_DIR" \
+            --version "${{ steps.version.outputs.version }}" \
+            --app-version "${{ steps.version.outputs.app_version }}" \
+            -d dist
+
+      - name: Upload chart artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: beeatlas-vscode-chart
+          path: dist/*.tgz
+          if-no-files-found: error
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
+
+      - name: Push chart to GHCR
+        if: github.event_name != 'pull_request'
+        run: helm push dist/*.tgz "oci://ghcr.io/${{ github.repository_owner }}/charts"

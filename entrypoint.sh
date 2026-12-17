@@ -1,12 +1,16 @@
 #!/bin/bash
+# Точка входа контейнера Web IDE.
+#
+# Рассчитана на запуск БЕЗ root: ничего не требует sudo, всё, что требует
+# привилегий, выполняется только если root/sudo доступны, и никогда не валит
+# старт. Служебные данные (запечённое расширение, дефолтные настройки) лежат
+# в /opt/beeatlas — вне /home/vscode, поэтому PVC, смонтированный поверх
+# домашней директории, ничего не скрывает.
 set -e
 
-# ------------------------------------------------------------
-# Хелперы: контейнер может быть запущен не от root и без
-# CAP_SETUID/CAP_SETGID (например, в Kubernetes с runAsNonRoot,
-# cap-drop ALL или no-new-privileges). Тогда sudo не работает —
-# это не повод падать: всё, что требует root, делаем best-effort.
-# ------------------------------------------------------------
+log() { echo "$*"; }
+warn() { echo "WARN: $*" >&2; }
+
 IS_ROOT=0
 [ "$(id -u)" -eq 0 ] && IS_ROOT=1
 
@@ -22,9 +26,8 @@ as_root() {
     fi
 }
 
-warn() {
-    echo "WARN: $*" >&2
-}
+UID_NUM="$(id -u)"
+GID_NUM="$(id -g)"
 
 # ------------------------------------------------------------
 # Проверка обязательных переменных
@@ -35,104 +38,166 @@ if [ -z "${PASSWORD:-}" ]; then
 fi
 
 # ------------------------------------------------------------
-# Установка сертификатов (если есть)
+# Хелпер: каталог должен существовать и быть доступным на запись.
+# Если это не так и есть root/sudo — пытаемся исправить владельца.
+# Возвращает 1, если каталог так и остался недоступным.
+# ------------------------------------------------------------
+ensure_dir() { # ensure_dir <путь> [recursive]
+    local path="$1" recursive="${2:-0}"
+
+    if mkdir -p "$path" 2>/dev/null && [ -w "$path" ]; then
+        return 0
+    fi
+
+    if have_root; then
+        as_root mkdir -p "$path" 2>/dev/null || true
+        if [ "$recursive" = "1" ]; then
+            as_root chown -R "$UID_NUM:$GID_NUM" "$path" 2>/dev/null || true
+        else
+            as_root chown "$UID_NUM:$GID_NUM" "$path" 2>/dev/null || true
+        fi
+        [ -w "$path" ] && return 0
+    fi
+
+    return 1
+}
+
+# ------------------------------------------------------------
+# Установка сертификатов (если есть и есть root)
 # ------------------------------------------------------------
 CERT_DIR="/certs"
 if [ -d "$CERT_DIR" ] && compgen -G "$CERT_DIR/*.crt" > /dev/null; then
     if have_root; then
-        echo "Обнаружены сертификаты в $CERT_DIR, устанавливаем в системное хранилище..."
+        log "Обнаружены сертификаты в $CERT_DIR, устанавливаем в системное хранилище..."
         if as_root cp "$CERT_DIR"/*.crt /usr/local/share/ca-certificates/ \
             && as_root update-ca-certificates --fresh; then
             export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
             export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
             export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-            echo "Сертификаты установлены, переменные окружения настроены."
+            log "Сертификаты установлены, переменные окружения настроены."
         else
             warn "не удалось установить сертификаты из $CERT_DIR, продолжаем без них."
         fi
     else
-        warn "в $CERT_DIR есть .crt, но нет прав root (sudo недоступен) — установка сертификатов пропущена."
+        warn "в $CERT_DIR есть .crt, но нет прав root — установка сертификатов пропущена."
     fi
 else
-    echo "Папка /certs не содержит .crt файлов или отсутствует, пропускаем."
+    log "Папка /certs не содержит .crt файлов или отсутствует, пропускаем."
 fi
 
 # ------------------------------------------------------------
-# Права для ~/.local
+# Каталог данных code-server (настройки, расширения, логи).
+# По умолчанию — внутри домашней директории; если она недоступна
+# на запись (PVC от root, чужой uid) — падаем в /tmp, но стартуем.
 # ------------------------------------------------------------
-LOCAL_DIR="/home/vscode/.local"
-SHARE_DIR="$LOCAL_DIR/share/code-server"
+HOME_DIR="/home/vscode"
+[ -d "$HOME_DIR" ] || HOME_DIR="${HOME:-/tmp}"
 
-if ! mkdir -p "$SHARE_DIR" 2>/dev/null; then
-    if have_root; then
-        as_root mkdir -p "$SHARE_DIR" || warn "не удалось создать $SHARE_DIR."
-    else
-        warn "не удалось создать $SHARE_DIR (нет прав, sudo недоступен)."
-    fi
+DATA_DIR="${CODE_SERVER_DATA_DIR:-$HOME_DIR/.local/share/code-server}"
+FALLBACK_DATA_DIR="/tmp/beeatlas-code-server-$UID_NUM"
+
+if ! ensure_dir "$DATA_DIR" 1; then
+    warn "каталог $DATA_DIR недоступен на запись — использую $FALLBACK_DATA_DIR (данные не переживут перезапуск контейнера)."
+    DATA_DIR="$FALLBACK_DATA_DIR"
+    ensure_dir "$DATA_DIR" 1 || { echo "ERROR: не удалось подготовить $DATA_DIR." >&2; exit 1; }
 fi
 
-if [ ! -w "$LOCAL_DIR" ] || [ ! -w "$SHARE_DIR" ]; then
-    if have_root; then
-        echo "Настраиваем права на $LOCAL_DIR для пользователя vscode..."
-        as_root chown -R vscode:vscode "$LOCAL_DIR" \
-            || warn "chown $LOCAL_DIR не удался, продолжаем."
-    else
-        warn "$LOCAL_DIR недоступен для записи, но sudo недоступен — продолжаем без chown."
-    fi
-else
-    echo "Права на $LOCAL_DIR в порядке, chown не требуется."
-fi
+# code-server пишет логи в $XDG_DATA_HOME/code-server/coder-logs, а конфиг —
+# в $XDG_CONFIG_HOME/code-server/, независимо от --user-data-dir. Уводим XDG
+# в каталог данных: иначе на недоступной домашней директории (или при чужом
+# uid, когда HOME=/) code-server падает с EACCES на mkdir.
+export XDG_DATA_HOME="$DATA_DIR/xdg-data"
+export XDG_CONFIG_HOME="$DATA_DIR/xdg-config"
+export XDG_STATE_HOME="$DATA_DIR/xdg-state"
+ensure_dir "$XDG_DATA_HOME" 1 || true
+ensure_dir "$XDG_CONFIG_HOME" 1 || true
+ensure_dir "$XDG_STATE_HOME" 1 || true
+
+EXT_DIR="${EXTENSIONS_DIR:-$DATA_DIR/extensions}"
+ensure_dir "$EXT_DIR" 1 || warn "каталог расширений $EXT_DIR недоступен на запись — IDE запустится без расширений."
 
 # ------------------------------------------------------------
-# Копирование запасных расширений, если папка extensions пуста или отсутствует
+# Расширение C4 из образа (запечено в /opt/beeatlas, а не в ~/),
+# чтобы монтаж PVC в /home/vscode его не скрывал.
 # ------------------------------------------------------------
-EXTENSIONS_DIR="/home/vscode/.local/share/code-server/extensions"
-SAVE_DIR="/home/vscode/.local/share/code-server/extensions-save"
-
-if [ -d "$SAVE_DIR" ]; then
-    if [ ! -d "$EXTENSIONS_DIR" ] || [ -z "$(ls -A "$EXTENSIONS_DIR" 2>/dev/null)" ]; then
-        echo "Копируем сохранённые расширения из $SAVE_DIR в $EXTENSIONS_DIR"
-        if mkdir -p "$EXTENSIONS_DIR" 2>/dev/null && cp -r "$SAVE_DIR"/* "$EXTENSIONS_DIR/" 2>/dev/null; then
-            echo "Расширения скопированы."
-        elif have_root && as_root mkdir -p "$EXTENSIONS_DIR" \
-            && as_root cp -r "$SAVE_DIR"/* "$EXTENSIONS_DIR/"; then
-            as_root chown -R vscode:vscode "$EXTENSIONS_DIR" \
-                || warn "chown $EXTENSIONS_DIR не удался, продолжаем."
-            echo "Расширения скопированы (через sudo)."
+SEED_EXT="/opt/beeatlas/extensions-save"
+if [ -d "$SEED_EXT" ]; then
+    if [ -z "$(ls -A "$EXT_DIR" 2>/dev/null)" ]; then
+        log "Копируем сохранённые расширения из $SEED_EXT в $EXT_DIR"
+        if cp -R "$SEED_EXT/." "$EXT_DIR/" 2>/dev/null; then
+            log "Расширения установлены."
         else
-            warn "не удалось скопировать расширения в $EXTENSIONS_DIR — IDE запустится без них."
+            warn "не удалось скопировать расширения в $EXT_DIR — IDE запустится без них."
         fi
     else
-        echo "Папка $EXTENSIONS_DIR уже содержит расширения, пропускаем копирование."
+        log "Папка $EXT_DIR уже содержит расширения, пропускаем копирование."
     fi
 else
-    echo "Запасная папка $SAVE_DIR не найдена, пропускаем."
+    warn "не найдена папка $SEED_EXT — расширения не установлены."
 fi
 
 # ------------------------------------------------------------
-# Настройка пароля (если задан)
+# Настройки code-server: офлайн-режим. Ключи из образа всегда
+# выставляются, остальные настройки пользователя сохраняются.
 # ------------------------------------------------------------
-if [ ! -z "$PASSWORD" ]; then
-    echo "Устанавливаем пароль из переменной окружения..."
-    if sed -i "s/password:.*/password: $PASSWORD/g" /home/vscode/.config/code-server/config.yaml 2>/dev/null; then
-        echo "Пароль записан в config.yaml."
-    else
-        warn "не удалось обновить config.yaml (файл недоступен для записи), используем \$PASSWORD."
+SETTINGS_SRC="/opt/beeatlas/User/settings.json"
+USER_DIR="$DATA_DIR/User"
+SETTINGS_DST="$USER_DIR/settings.json"
+
+if ensure_dir "$USER_DIR"; then
+    if command -v python3 >/dev/null 2>&1 && [ -f "$SETTINGS_SRC" ]; then
+        python3 - "$SETTINGS_SRC" "$SETTINGS_DST" <<'PY' 2>/dev/null || warn "не удалось обновить $SETTINGS_DST."
+import json, os, sys
+
+src, dst = sys.argv[1], sys.argv[2]
+defaults = json.load(open(src))
+current = {}
+if os.path.exists(dst):
+    try:
+        current = json.load(open(dst))
+    except Exception:
+        current = {}
+current.update(defaults)
+tmp = dst + ".tmp"
+with open(tmp, "w") as fh:
+    json.dump(current, fh, indent=4)
+    fh.write("\n")
+os.replace(tmp, dst)
+PY
+    elif [ ! -f "$SETTINGS_DST" ] && [ -f "$SETTINGS_SRC" ]; then
+        cp "$SETTINGS_SRC" "$SETTINGS_DST" 2>/dev/null || warn "не удалось записать $SETTINGS_DST."
     fi
+else
+    warn "каталог $USER_DIR недоступен на запись — настройки офлайн-режима не применены."
 fi
 
 # ------------------------------------------------------------
-# Переход в рабочую директорию (если задана)
+# Рабочая директория
 # ------------------------------------------------------------
-if [ ! -z "$WORKSPACE" ]; then
-    mkdir -p "/home/vscode/$WORKSPACE" 2>/dev/null \
-        || warn "не удалось создать /home/vscode/$WORKSPACE."
-    cd "/home/vscode/$WORKSPACE" 2>/dev/null \
-        || warn "не удалось перейти в /home/vscode/$WORKSPACE, стартуем из $(pwd)."
+WORK_DIR="$HOME_DIR/${WORKSPACE:-workspace}"
+if ! ensure_dir "$WORK_DIR"; then
+    warn "каталог $WORK_DIR недоступен на запись — рабочая директория перенесена в $DATA_DIR/workspace."
+    WORK_DIR="$DATA_DIR/workspace"
+    ensure_dir "$WORK_DIR" || warn "не удалось создать $WORK_DIR."
 fi
 
 # ------------------------------------------------------------
-# Запуск code-server с отключённой проверкой доверия,
-# телеметрией и проверкой обновлений (для работы без доступа в интернет)
+# Запуск code-server: конфиг лежит в каталоге данных, а не в ~/.config
+# (иначе code-server сам создаёт ~/.config и падает EACCES, если домашняя
+# директория только для чтения). Пароль берётся из $PASSWORD.
 # ------------------------------------------------------------
-exec code-server --bind-addr 0.0.0.0:8080 --disable-workspace-trust --disable-telemetry --disable-update-check "/home/vscode/$WORKSPACE"
+CONFIG_FILE="$DATA_DIR/config.yaml"
+cat > "$CONFIG_FILE" <<'EOF'
+bind-addr: 0.0.0.0:8080
+auth: password
+cert: false
+EOF
+
+exec code-server \
+    --config "$CONFIG_FILE" \
+    --user-data-dir "$DATA_DIR" \
+    --extensions-dir "$EXT_DIR" \
+    --disable-workspace-trust \
+    --disable-telemetry \
+    --disable-update-check \
+    "$WORK_DIR"

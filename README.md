@@ -14,9 +14,10 @@ Web IDE для BeeAtlas: [code-server](https://github.com/cdr/code-server) (VS C
 
 | Файл | Назначение |
 |------|------------|
-| `Dockerfile` | Ubuntu 24.04 + Node 20 + code-server + C4-расширение из `vscode-extensions/` |
-| `entrypoint.sh` | Установка сертификатов из `/certs`, восстановление расширений, пароль, запуск code-server |
+| `Dockerfile` | Ubuntu 24.04 + Node 20 + code-server + C4-расширение из `vscode-extensions/` (запекается в `/opt/beeatlas`) |
+| `entrypoint.sh` | Запуск без root: офлайн-настройки, восстановление расширений из `/opt/beeatlas`, сертификаты `/certs` (если есть root) |
 | `docker-compose.yml` | Локальный запуск (сборка из исходников или готовый образ) |
+| `deploy/kubernetes.example.yaml` | Пример Deployment/Service/PVC для Kubernetes (non-root, PVC на `/home/vscode`) |
 | `vscode-extensions/` | Вендоренное расширение `vimpelcom.c4-varp` 2.1.5 (ставится в образ и монтируется в контейнер) |
 
 ## Переменные окружения
@@ -25,6 +26,8 @@ Web IDE для BeeAtlas: [code-server](https://github.com/cdr/code-server) (VS C
 |------------|-------------|--------------|----------|
 | `PASSWORD` | **да** | — | Пароль для входа в web IDE. Без неё контейнер завершится с ошибкой |
 | `WORKSPACE` | нет | `workspace` | Рабочая директория внутри `/home/vscode` |
+| `CODE_SERVER_DATA_DIR` | нет | `$HOME/.local/share/code-server` | Каталог данных code-server (настройки, расширения, логи). Удобно вынести на отдельный том |
+| `EXTENSIONS_DIR` | нет | `$CODE_SERVER_DATA_DIR/extensions` | Каталог расширений (монтируется `docker-compose.yml`) |
 
 Порт контейнера — `8080`. Пробрасывается на хост как `8088`.
 
@@ -47,7 +50,7 @@ docker compose down
 
 - `./workspace` → `/home/vscode/workspace` — проекты;
 - `./vscode-extensions` → `/home/vscode/.local/share/code-server/extensions` — предустановленное C4-расширение
-  (если папка пуста, `entrypoint.sh` восстанавливает расширения из `extensions-save` внутри образа);
+  (если папка пуста, `entrypoint.sh` восстанавливает расширения из `/opt/beeatlas/extensions-save` внутри образа);
 - `./certs` → `/certs:ro` — дополнительные `.crt`, которые добавляются в системное хранилище
   (нужно для самоподписанных сертификатов внутренних сервисов).
 
@@ -63,14 +66,15 @@ docker build -t ghcr.io/tech-beeline/beeatlas-vscode:latest .
 маркетплейс не используется. Чтобы VS Code Server не пытался проверять обновления (в закрытой сети такие
 запросы висят в таймаутах и блокируют работу в UI):
 
-- в образ записывается `~/.local/share/code-server/User/settings.json` с
+- в образе лежит `/opt/beeatlas/User/settings.json` с
   `extensions.autoCheckUpdates: false`, `extensions.autoUpdate: false`, `extensions.ignoreRecommendations: true`,
-  `update.mode: none` и `telemetry.telemetryLevel: off`;
+  `update.mode: none` и `telemetry.telemetryLevel: off`; `entrypoint.sh` переносит эти ключи в
+  `<data-dir>/User/settings.json` при каждом старте (остальные настройки пользователя сохраняются);
 - code-server запускается с `--disable-update-check --disable-telemetry`;
 - в `vscode-extensions/extensions.json` расширение помечено как `pinned`.
 
 Если папка `vscode-extensions` не смонтирована (или пустая), `entrypoint.sh` восстановит расширение
-из `extensions-save` внутри образа — тоже без сети.
+из `/opt/beeatlas/extensions-save` внутри образа — тоже без сети.
 
 Папка `vscode-extensions` монтируется в контейнер **read-write**: версия расширения, обновлённая вручную
 (например, через UI при наличии доступа в интернет), сохраняется на хосте и используется после перезапуска
@@ -78,20 +82,37 @@ docker build -t ghcr.io/tech-beeline/beeatlas-vscode:latest .
 
 ### Запуск без root (Kubernetes)
 
-`entrypoint.sh` не требует root: если контейнер запущен non-root и `sudo` недоступен
-(`runAsNonRoot`, `cap-drop: ALL`, `allowPrivilegeEscalation: false`), шаги, которым нужен root
-(`chown ~/.local`, установка сертификатов из `/certs`), пропускаются с предупреждением `WARN`,
-а IDE стартует. `chown` вообще не выполняется, если `~/.local` уже принадлежит пользователю
-`vscode` — как в образе по умолчанию.
+Образ рассчитан на non-root и не требует `sudo`:
 
-Что нужно учесть в манифесте:
+- `entrypoint.sh` лежит в `/usr/local/bin/entrypoint.sh`, запечённое расширение и дефолтные настройки — в
+  `/opt/beeatlas`. Поэтому PVC можно монтировать **прямо в `/home/vscode`** — служебные файлы не скрываются;
+- пароль берётся из `$PASSWORD`, конфиг code-server пишется в каталог данных, а не в `~/.config`;
+- XDG-каталоги code-server (`coder-logs`, конфиг) уводятся в каталог данных, чтобы он не падал с `EACCES`
+  на недоступной домашней директории;
+- если домашняя директория недоступна на запись (том от root, чужой uid), IDE всё равно стартует: данные и
+  расширения переносятся в `/tmp/beeatlas-code-server-<uid>` с предупреждением `WARN`. Это аварийный режим —
+  данные не переживут перезапуск, но расширение C4 будет на месте;
+- сертификаты из `/certs` устанавливаются только при наличии root; без root — `WARN` и пропуск.
 
-- каталог для расширений (`emptyDir`/PVC на `~/.local/share/code-server/extensions`) должен быть
-  доступен для записи пользователю uid 1000, иначе расширение не скопируется из `extensions-save` и в логе будет
-  `WARN: не удалось скопировать расширения` — задайте `fsGroup: 1000` или `securityContext.runAsUser: 1000`
-  с подходящим владельцем тома;
-- сертификаты из `/certs` устанавливаются только при наличии root: в non-root режиме они не попадут
-  в системное хранилище, используйте смонтированный `ca-certificates.crt` и `NODE_EXTRA_CA_CERTS`.
+Чтобы данные и расширения сохранялись, том должен быть записываем для uid 1000. Проще всего — `fsGroup`:
+
+```yaml
+securityContext:
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000               # kubelet даст группе права rw на том
+  fsGroupChangePolicy: OnRootMismatch
+```
+
+Готовый манифест: [`deploy/kubernetes.example.yaml`](deploy/kubernetes.example.yaml).
+
+Что учесть:
+
+- `fsGroup` работает для `emptyDir` и блочных CSI (local-path, EBS/Ceph RBD и т.п.). Для NFS обычно нет —
+  там владельца задаёт сервер;
+- если том нельзя отдать uid 1000, без root остаётся только аварийный `/tmp`-режим (данные не сохраняются)
+  либо подготовка каталогов отдельным Job под нужным SCC;
+- `readOnlyRootFilesystem: true` допустим, если каталог данных, `workspace` и `/tmp` вынесены на writable-тома.
 
 ### Обновление расширения
 

@@ -1,0 +1,19 @@
+apiVersion: v2
+name: beeatlas-vscode
+description: Web IDE BeeAtlas — code-server с расширением C4 VARP (vimpelcom.c4-varp)
+type: application
+version: 0.1.0
+appVersion: "2.1.5"
+home: https://github.com/tech-beeline/beeatlas-vscode
+sources:
+  - https://github.com/tech-beeline/beeatlas-vscode
+keywords:
+  - code-server
+  - web-ide
+  - c4
+  - varp
+  - structurizr
+maintainers:
+  - name: tech-beeline
+annotations:
+  category: Development

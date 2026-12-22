@@ -34,18 +34,18 @@ RUN groupadd --gid $USER_GID $USERNAME \
     && echo "$USERNAME ALL=(root) NOPASSWD:ALL" > /etc/sudoers.d/$USERNAME \
     && chmod 0440 /etc/sudoers.d/$USERNAME
 
-USER $USERNAME
-WORKDIR /home/$USERNAME
+# Всё служебное — вне /home/vscode, чтобы PVC, смонтированный поверх домашней
+# директории, ничего не скрывал: ни entrypoint, ни запечённое расширение,
+# ни дефолтные настройки.
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod 0755 /usr/local/bin/entrypoint.sh
 
-RUN mkdir -p /home/$USERNAME/.config/code-server && \
-    echo 'bind-addr: 0.0.0.0:8080' > /home/$USERNAME/.config/code-server/config.yaml && \
-    echo 'auth: password' >> /home/$USERNAME/.config/code-server/config.yaml && \
-    echo 'password: changeme' >> /home/$USERNAME/.config/code-server/config.yaml && \
-    echo 'cert: false' >> /home/$USERNAME/.config/code-server/config.yaml
+# Запекаем расширение C4 из репозитория (vscode-extensions/), чтобы оно ставилось
+# без обращения к маркетплейсу.
+COPY --chown=$USERNAME:$USERNAME vscode-extensions /opt/beeatlas/extensions-save
 
-# Отключаем автообновление расширений и проверку обновлений в закрытых сетях,
-# иначе VS Code Server уходит в таймауты к маркетплейсу и блокирует работу в UI.
-RUN mkdir -p /home/$USERNAME/.local/share/code-server/User && cat > /home/$USERNAME/.local/share/code-server/User/settings.json <<'EOF'
+# Настройки офлайн-режима: code-server не ходит в маркетплейс и не проверяет обновления.
+RUN mkdir -p /opt/beeatlas/User && cat > /opt/beeatlas/User/settings.json <<'EOF'
 {
     "extensions.autoCheckUpdates": false,
     "extensions.autoUpdate": false,
@@ -54,16 +54,12 @@ RUN mkdir -p /home/$USERNAME/.local/share/code-server/User && cat > /home/$USERN
     "telemetry.telemetryLevel": "off"
 }
 EOF
+RUN chown -R $USERNAME:$USERNAME /opt/beeatlas
 
-# Запекаем расширение C4 из репозитория (vscode-extensions/), чтобы оно ставилось
-# без обращения к маркетплейсу, и сохраняем как запасную папку для entrypoint.sh
-COPY --chown=$USERNAME:$USERNAME vscode-extensions /home/$USERNAME/.local/share/code-server/extensions-save
-
-COPY --chown=$USERNAME:$USERNAME entrypoint.sh /home/vscode/entrypoint.sh
-RUN chmod +x /home/vscode/entrypoint.sh
+USER $USERNAME
+WORKDIR /home/$USERNAME
 
 EXPOSE 8080
 
 ENTRYPOINT ["/usr/bin/dumb-init", "--"]
-CMD ["/home/vscode/entrypoint.sh"]
-
+CMD ["/usr/local/bin/entrypoint.sh"]

@@ -1,0 +1,107 @@
+# Пример запуска Web IDE в Kubernetes без root.
+#
+# Ключевое:
+#   - образ работает под uid 1000 и не требует sudo;
+#   - PVC смонтирован прямо в /home/vscode: entrypoint, запечённое расширение
+#     и дефолтные настройки лежат в /opt/beeatlas и /usr/local/bin, поэтому
+#     монтаж их не скрывает;
+#   - fsGroup: 1000 делает том записываемым для vscode (kubelet выставит группу
+#     и групповые права), иначе IDE стартует в аварийном /tmp-режиме без
+#     сохранения данных.
+#
+# Замените image на нужный тег, secret web-ide-password и StorageClass.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: web-ide-home
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+  # storageClassName: <ваш-storage-class>
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: web-ide-password
+type: Opaque
+stringData:
+  password: change-me
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-ide
+spec:
+  selector:
+    app: web-ide
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-ide
+spec:
+  replicas: 1
+  # Каталог расширений на PVC не расшаривается между репликами, поэтому RWO-том
+  # и одна реплика; для нескольких реплик разделите workspace и home.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: web-ide
+  template:
+    metadata:
+      labels:
+        app: web-ide
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      containers:
+        - name: web-ide
+          image: ghcr.io/tech-beeline/beeatlas-vscode:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: web-ide-password
+                  key: password
+            - name: WORKSPACE
+              value: workspace
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          volumeMounts:
+            - name: home
+              mountPath: /home/vscode
+      volumes:
+        - name: home
+          persistentVolumeClaim:
+            claimName: web-ide-home

@@ -1,0 +1,32 @@
+BeeAtlas Web IDE развёрнут.
+
+1. Открыть IDE:
+
+{{- if .Values.ingress.enabled }}
+{{- range .Values.ingress.hosts }}
+   {{- if $.Values.ingress.tls }}https{{ else }}http{{ end }}://{{ .host }}
+{{- end }}
+{{- else if and (eq .Values.service.type "NodePort") .Values.service.nodePort }}
+   http://<нода>:{{ .Values.service.nodePort }}
+{{- else }}
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "beeatlas-vscode.fullname" . }} 8080:{{ .Values.service.port }}
+   затем http://localhost:8080
+{{- end }}
+
+2. Пароль:
+
+   {{- if .Values.existingSecret }}
+   взять из секрета {{ .Values.existingSecret }}, ключ {{ .Values.existingSecretKey }}
+   {{- else }}
+   kubectl -n {{ .Release.Namespace }} get secret {{ include "beeatlas-vscode.secretName" . }} -o jsonpath='{.data.{{ .Values.existingSecretKey }}}' | base64 -d
+   {{- end }}
+
+3. Обновление расширения C4 VARP (без доступа к маркетплейсу):
+   положите .vsix в /home/vscode/workspace и выполните
+   Ctrl+Shift+P → "Extensions: Install from VSIX...".
+   Расширения хранятся на томе {{ include "beeatlas-vscode.pvcName" . }} и переживают перезапуск пода.
+
+{{- if not .Values.persistence.enabled }}
+ВНИМАНИЕ: persistence.enabled=false — данные и расширения живут в emptyDir
+и потеряются при пересоздании пода.
+{{- end }}
